@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import * as echarts from 'echarts/core';
-import { BarChart, LineChart } from 'echarts/charts';
+import { BarChart, LineChart, SankeyChart } from 'echarts/charts';
 import {
   GridComponent,
   LegendComponent,
@@ -15,6 +15,7 @@ import type { EChartsOption } from 'echarts';
 echarts.use([
   BarChart,
   LineChart,
+  SankeyChart,
   GridComponent,
   LegendComponent,
   TitleComponent,
@@ -27,7 +28,7 @@ type Props = {
   option: EChartsOption;
   height?: number;
   loading?: boolean;
-  onItemClick?: (params: { name: string; dataIndex: number; seriesName?: string }) => void;
+  onItemClick?: (params: { name: string; dataIndex: number; seriesName?: string; dataType?: string; data?: unknown }) => void;
   onZoom?: (range: { from_ms: number; to_ms: number }) => void;
   resetKey?: string | number;
 };

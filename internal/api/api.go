@@ -61,6 +61,7 @@ func (a *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/timeseries", a.timeseries)
 	mux.HandleFunc("GET /api/v1/interface-timeseries", a.interfaceTimeseries)
 	mux.HandleFunc("GET /api/v1/top", a.top)
+	mux.HandleFunc("GET /api/v1/sankey", a.sankey)
 	mux.HandleFunc("GET /api/v1/flows", a.flows)
 	mux.Handle("/", a.static())
 	// Order matters: gzip sits innermost so the metrics wrapper still sees the
