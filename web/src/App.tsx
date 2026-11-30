@@ -243,6 +243,21 @@ function fmtBytes(n: number): string {
   return `${v >= 10 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
 }
 
+// fmtCompactBytes is the same scale with the unit and its space removed, so a
+// y-axis label fits a phone-width chart without stealing a third of the plot.
+function fmtCompactBytes(n: number): string {
+  if (!Number.isFinite(n)) return '—';
+  const units = ['B', 'K', 'M', 'G', 'T'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  if (i === 0) return `${Math.round(v)} B`;
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1)}${units[i]}`;
+}
+
 function fmtNumber(n: number): string {
   return new Intl.NumberFormat('en-US', { notation: n > 1_000_000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(n ?? 0);
 }
@@ -422,10 +437,54 @@ function Empty({ title, detail }: { title: string; detail?: string }) {
   );
 }
 
+// The dashboard's phone breakpoint (see styles.css). Chart geometry and the
+// summary block both need it in JS, not only in CSS: ECharts lays out its grid
+// from the option object, so a media query alone cannot reclaim the gutter.
+const NARROW_QUERY = '(max-width: 600px)';
+
+function useNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_QUERY).matches);
+  useEffect(() => {
+    const media = window.matchMedia(NARROW_QUERY);
+    const onChange = () => setNarrow(media.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+  return narrow;
+}
+
+// The summary-card fold is remembered per browser so a reader who opens it once
+// does not have to open it again on every visit. It only applies to narrow
+// viewports: a wide screen always shows its cards, so folding them on a phone
+// (or before rotating a tablet) can never leave a desktop with an empty summary.
+const CARDS_KEY = 'nfvis.overview.cards';
+
+function readCardsPreference(): boolean | null {
+  try {
+    const saved = window.localStorage.getItem(CARDS_KEY);
+    if (saved === 'open') return true;
+    if (saved === 'closed') return false;
+  } catch {
+    // Private browsing and sandboxed frames can refuse storage; the default stands.
+  }
+  return null;
+}
+
+// cardsOpenFor resolves the effective state: above the breakpoint the cards are
+// always open; below it the reader's remembered choice decides, and a reader who
+// has never chosen starts folded.
+function cardsOpenFor(narrow: boolean, preference: boolean | null): boolean {
+  return !narrow || preference === true;
+}
+
 export default function App() {
   const [nav, setNav] = useState<NavState>(readNav);
   const historyMode = useRef<HistoryMode>('replace');
   const popNavigation = useRef(false);
+  // Below the stylesheet's 600px breakpoint the chart is ~320px wide, so the
+  // desktop grid gutter and the spelled-out "244 KiB/s" tick labels together
+  // ate about 37% of the canvas before the first data point.
+  const narrow = useNarrowViewport();
 
   const [tick, setTick] = useState(0);
   const [settled, setSettled] = useState(0);
@@ -474,6 +533,12 @@ export default function App() {
   const [selectedFlow, setSelectedFlow] = useState<Flow | null>(null);
   const [aggregateNotice, setAggregateNotice] = useState('');
   const [pendingRequests, setPendingRequests] = useState(0);
+  // The overview's five summary cards are a full phone screen on their own, and
+  // the chart is what the page exists for, so the cards fold away on a phone.
+  // The preference is the reader's explicit choice; `cardsOpen` combines it with
+  // the viewport so a wide screen always shows the cards.
+  const [cardsPreference, setCardsPreference] = useState<boolean | null>(readCardsPreference);
+  const cardsOpen = cardsOpenFor(narrow, cardsPreference);
   // Bands the reader switched off in the stacked-chart legend. This is view
   // state, not URL state: it resets whenever the chart's data changes.
   const [hiddenBands, setHiddenBands] = useState<string[]>([]);
@@ -556,6 +621,16 @@ export default function App() {
     const next = !paused;
     setPaused(next);
     if (!next) setTick((v) => v + 1);
+  };
+
+  const toggleCards = () => {
+    const next = !cardsOpen;
+    setCardsPreference(next);
+    try {
+      window.localStorage.setItem(CARDS_KEY, next ? 'open' : 'closed');
+    } catch {
+      // Remembering the choice is a convenience; failing to store it is not an error.
+    }
   };
 
   const applyChartZoom = (zoomed: Range) => {
@@ -918,6 +993,16 @@ export default function App() {
       const value = new Intl.NumberFormat('en-US', { notation: v >= 1_000_000 ? 'compact' : 'standard', maximumFractionDigits: 3 }).format(v);
       return `${value} ${metric === 'bytes' ? 'B' : metric}/s`;
     };
+    // Axis ticks are the only reason the plot needs a left gutter, so on a phone
+    // they drop the unit's spelled-out form: "244 KiB/s" becomes "244K/s". The
+    // unit stays legible in the tooltip, which has room for it.
+    const fmtTick = (v: number) => {
+      if (narrow) {
+        if (metric === 'bytes') return `${fmtCompactBytes(v)}/s`;
+        return new Intl.NumberFormat('en-US', { notation: v >= 10_000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(v);
+      }
+      return fmtRate(v);
+    };
     const durationByBucket = new Map(points.map((p) => [p.bucket_ms, p.duration_ms]));
     const rate = (value: number, bucket: number) => value * 1000 / (durationByBucket.get(bucket) || series?.bucket_ms || 60000);
     // Every band keeps its series (with empty data when hidden) so ECharts never
@@ -969,7 +1054,12 @@ export default function App() {
 
     return {
       backgroundColor: 'transparent',
-      grid: { left: 58, right: 24, top: 44, bottom: 56, containLabel: true },
+      // `left` is a gutter for the y-axis ticks and ECharts adds the labels on
+      // top of it, so every pixel here is plot the reader cannot see. On a phone
+      // the ticks are four characters shorter, so the gutter shrinks with them.
+      grid: narrow
+        ? { left: 2, right: 6, top: 44, bottom: 56, containLabel: true }
+        : { left: 58, right: 24, top: 44, bottom: 56, containLabel: true },
       tooltip: {
         trigger: 'axis',
         backgroundColor: '#151b28',
@@ -1017,7 +1107,7 @@ export default function App() {
           type: 'value' as const,
           axisLabel: {
             color: axisColor,
-            formatter: (v: number) => `${v < 0 ? '−' : ''}${fmtRate(Math.abs(v))}`,
+            formatter: (v: number) => `${v < 0 ? '−' : ''}${fmtTick(Math.abs(v))}`,
           },
           splitLine: { lineStyle: { color: gridColor } },
         },
@@ -1028,7 +1118,7 @@ export default function App() {
 
   const tsOption = useMemo(() => overviewSelection
     ? seriesOption(null, [], { result: visibleDirectional, wan: overviewSelection.wan })
-    : seriesOption(timeseries), [timeseries, nav.metric, overviewSelection, visibleDirectional]);
+    : seriesOption(timeseries), [timeseries, nav.metric, overviewSelection, visibleDirectional, narrow]);
   // Three states, and they must stay distinct: loading, loaded-and-empty, and
   // loaded-with-data. Collapsing the first two is what makes a slow query look
   // like a missing exporter. `!flowSeries` marks a series that has been cleared
@@ -1039,7 +1129,7 @@ export default function App() {
     : !!timeseries?.points.length;
   const flowChartOption = useMemo(
     () => seriesOption(flowSeries, hiddenBands),
-    [flowSeries, nav.metric, hiddenBands],
+    [flowSeries, nav.metric, hiddenBands, narrow],
   );
   const selectedTotals = useMemo(
     () => sumPoints(timeseries ?? flowSeries),
@@ -1181,13 +1271,26 @@ export default function App() {
 
         {nav.view === 'overview' && (
           <>
-            <section className="cards">
+            <div className={`overview-cards${cardsOpen ? '' : ' folded'}`}>
+              <button
+                className="cards-toggle"
+                type="button"
+                aria-expanded={cardsOpen}
+                aria-controls="overview-cards"
+                onClick={toggleCards}
+              >
+                <span className="cards-chevron" aria-hidden="true">{cardsOpen ? '▾' : '▸'}</span>
+                <span className="cards-toggle-label">{cardsOpen ? 'Hide summary' : 'Show summary'}</span>
+                {!cardsOpen && <span className="cards-toggle-hint">Collector counters and totals</span>}
+              </button>
+              <section className="cards" id="overview-cards" aria-label="Overview summary" hidden={!cardsOpen}>
               <div className="card"><span className="card-label">Last flow received</span><strong>{Number(counters.last_flow_received_ms) > 0 ? `${Math.max(0, Math.floor((now - Number(counters.last_flow_received_ms)) / 1000))} seconds ago` : '—'}</strong>{[['Last 5 minutes', 'flows_5min', 5], ['Last hour', 'flows_1hour', 60], ['Last 24 hours', 'flows_24hour', 1440]].map(([label, key, minutes]) => <Stat key={String(key)} label={String(label)} value={`${(Number(counters[String(key)] ?? 0) / Number(minutes)).toLocaleString(undefined, { maximumFractionDigits: 1 })} flows/min`} />)}<span className="card-hint">Since collector start</span></div>
               <div className="card"><span className="card-label">Flows received</span>{[['Last 5 minutes', 'flows_5min'], ['Last hour', 'flows_1hour'], ['Last 24 hours', 'flows_24hour']].map(([label, key]) => <Stat key={key} label={label} value={fmtNumber(Number(counters[key] ?? 0))} />)}<span className="card-hint">Since collector start</span></div>
               <div className="card"><span className="card-label">Collector</span><Stat label="Uptime" value={health ? fmtUptime(health.uptime_seconds) : '—'} /><Stat label="Dropped flows" value={fmtNumber(Number(counters.flows_dropped ?? 0))} /><Stat label="Avg/Med/P90 processing time" value={['processing_avg_ms', 'processing_median_ms', 'processing_p90_ms'].map((key) => typeof counters[key] === 'number' ? `${Number(counters[key]).toFixed(3)} ms` : '—').join(' / ')} /><span className="card-hint">Since collector start</span></div>
               <div className="card"><span className="card-label">Reported traffic</span>{['Last 5 minutes', 'Last hour', 'Last 24 hours'].map((label, i) => <Stat key={label} label={label} value={recentTraffic[i] ? fmtBytes(recentTraffic[i].points.reduce((sum, p) => sum + p.bytes, 0)) : '—'} />)}</div>
               <div className="card"><span className="card-label">All reported traffic · Selected window</span><Stat label="Bytes" value={fmtBytes(selectedTotals.bytes)} /><Stat label="Packets" value={fmtNumber(selectedTotals.packets)} /><Stat label="Flows" value={fmtNumber(selectedTotals.flows)} /></div>
-            </section>
+              </section>
+            </div>
             <Panel title={overviewSelection ? 'Interface traffic' : 'All reported traffic'} action={<div className="overview-chart-controls">
               <label className="chart-stack">
                 <span>Interface</span>
