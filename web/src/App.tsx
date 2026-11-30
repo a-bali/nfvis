@@ -17,6 +17,10 @@ import {
   type TopRow,
 } from './api';
 import { Chart, axisColor, gridColor, type EChartsOption } from './components/Chart';
+import { SankeyPanel } from './components/SankeyPanel';
+import { sankeyFilters } from './components/sankeyOptions';
+import { topPageBounds } from './topPageBounds';
+import type { SankeyNode } from './api';
 import './styles.css';
 
 type View = 'overview' | 'interfaces' | 'hosts' | 'vlans' | 'protocols' | 'flows' | 'system';
@@ -662,6 +666,14 @@ export default function App() {
     return { from_ms: to - preset.ms, to_ms: to };
   }, [nav.rangeKey, nav.customFrom, nav.customTo, tick, health?.coverage?.raw_oldest_ms, health?.coverage?.aggregate_oldest_ms, health?.coverage?.raw_available, health?.coverage?.aggregate_available]);
 
+  // An open custom start follows coverage, even while paused. Exclude the
+  // computed rolling end so ordinary polling cannot repeatedly restart Sankey.
+  const sankeyRangeKey = JSON.stringify([nav.rangeKey, nav.customFrom, nav.customTo,
+    nav.rangeKey === 'Custom' && !nav.customFrom ? [
+      health?.coverage?.raw_available, health?.coverage?.raw_oldest_ms,
+      health?.coverage?.aggregate_available, health?.coverage?.aggregate_oldest_ms,
+    ] : null]);
+
   const active = ALL_VIEWS.find((v) => v.id === nav.view)!;
   const dimension = active.dimension ?? '';
   const effectiveDirection =
@@ -806,7 +818,7 @@ export default function App() {
         } else {
           const t = await track(api.top(
             range, dimension, effectiveDirection, '',
-            50, nav.topPage * 50,
+            ...topPageBounds(nav.view, nav.topPage),
             signal, topSorting.sort.key, topSorting.sort.dir, hostFilterActive ? nav.hostQuery.trim() : '',
           ));
           if (cancelled) return;
@@ -966,6 +978,12 @@ export default function App() {
       flowPage: 0,
       topPage: 0,
     }), 'push');
+    window.scrollTo({ top: 0 });
+  };
+
+  const sankeyDrillDown = (nodes: SankeyNode[]) => {
+    const filters = sankeyFilters(dimension, nodes);
+    updateNav((prev) => ({ ...prev, view: 'flows', direction: defaultDirection('flows'), flowFilters: filters, flowPage: 0, topPage: 0 }), 'push');
     window.scrollTo({ top: 0 });
   };
 
@@ -1323,6 +1341,19 @@ export default function App() {
 
         {nav.view !== 'overview' && nav.view !== 'flows' && nav.view !== 'system' && (
           <>
+            {(dimension === 'interface' || dimension === 'host' || dimension === 'vlan') && <SankeyPanel
+              key={dimension}
+              dimension={dimension}
+              range={range}
+              rangeKey={sankeyRangeKey}
+              exporters={exporters}
+              paused={paused}
+              visible={visible}
+              fixedRange={nav.rangeKey === 'Custom' && !!nav.customTo}
+              rollingPreset={nav.rangeKey !== 'Custom'}
+              openStart={nav.rangeKey === 'Custom' && !nav.customFrom}
+              onNavigate={sankeyDrillDown}
+            />}
             {(dimension === 'interface' || dimension === 'host' || dimension === 'vlan') && (
               <div className="controls direction-row">
                 <span>Direction</span>
@@ -1345,7 +1376,7 @@ export default function App() {
             )}
             <Panel wide title={`Top ${active.label.toLowerCase()}`} subtitle={visibleTop ? `${fmtNumber(visibleTop.total)} values` : ''}>
               {visibleTop?.rows.length ? <Table top={visibleTop} onDrill={drillDown} sort={topSorting.sort} onSort={(key, numeric) => { topSorting.toggle(key, numeric); updateNav({ topPage: 0 }); }} /> : !visibleTop && !error ? <Empty title="Loading results" detail="Updating the ranked table." /> : <Empty title={hostFilterActive ? 'No matching hosts' : 'No data in this range'} detail={hostFilterActive ? 'Try a different DNS name or IP substring.' : 'Traffic may only exist in hourly aggregates; ranked aggregates still appear here.'} />}
-              {visibleTop && visibleTop.total > 50 && (
+              {nav.view !== 'hosts' && visibleTop && visibleTop.total > 50 && (
                 <div className="pager">
                   <button disabled={nav.topPage === 0} onClick={() => updateNav((prev) => ({ ...prev, topPage: prev.topPage - 1 }), 'push')}>Previous</button>
                   <span>Page {nav.topPage + 1} / {Math.ceil(visibleTop.total / 50)}</span>
@@ -1745,7 +1776,7 @@ function TimeWindowPicker({ range, rangeKey, customFrom, customTo, onPreset, onA
 
 function Panel({ title, subtitle, action, leading, children, wide, compact, titleToggle }: { title: string; subtitle?: string; action?: ReactNode; leading?: ReactNode; children: ReactNode; wide?: boolean; compact?: boolean; titleToggle?: { expanded: boolean; onToggle: () => void } }) {
   return (
-    <section className={`panel${wide ? ' wide' : ''}${compact ? ' compact' : ''}`}>
+    <section className={`panel${wide ? ' wide' : ''}${compact ? ' compact' : ''}${titleToggle ? ' collapsible' : ''}`}>
       <div className="panel-head">
         <div className="panel-head-left">{leading}
           {titleToggle ? (

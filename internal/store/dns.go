@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // DNSObservation is one endpoint lookup associated with a stored flow.
@@ -177,7 +178,7 @@ func (s *Store) applyDNSObservation(ctx context.Context, tx *sql.Tx, o DNSObserv
 // repetition carried no information — the same name observed in five hours is
 // one name — so the query collapses it and keeps MAX(last_ms) for ordering.
 func (s *Store) HistoricalNames(ctx context.Context, r Range, direction string) (map[string][]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT host, name FROM dns_host_history WHERE hour_ms >= ? AND hour_ms < ? AND direction=? GROUP BY host, name ORDER BY MAX(last_ms) DESC`, (r.FromMS/hourMS)*hourMS, r.ToMS, direction)
+	rows, err := s.historicalNamesRows(ctx, r, direction, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -191,4 +192,42 @@ func (s *Store) HistoricalNames(ctx context.Context, r Range, direction string) 
 		out[ip] = append(out[ip], name)
 	}
 	return out, rows.Err()
+}
+
+// LatestHistoricalNames returns the most recent non-empty historical name for
+// each requested host, using the same range and ordering as HistoricalNames.
+// Callers should pass only the hosts they display, not an unbounded host set.
+func (s *Store) LatestHistoricalNames(ctx context.Context, r Range, direction string, hosts []string) (map[string]string, error) {
+	out := make(map[string]string, len(hosts))
+	if len(hosts) == 0 {
+		return out, nil
+	}
+	rows, err := s.historicalNamesRows(ctx, r, direction, hosts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var host, name string
+		if err := rows.Scan(&host, &name); err != nil {
+			return nil, err
+		}
+		if name != "" && out[host] == "" {
+			out[host] = name
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) historicalNamesRows(ctx context.Context, r Range, direction string, hosts []string) (*sql.Rows, error) {
+	query := `SELECT host, name FROM dns_host_history WHERE hour_ms >= ? AND hour_ms < ? AND direction=?`
+	args := []interface{}{(r.FromMS / hourMS) * hourMS, r.ToMS, direction}
+	if len(hosts) > 0 {
+		query += ` AND host IN (` + strings.TrimRight(strings.Repeat("?,", len(hosts)), ",") + `)`
+		for _, host := range hosts {
+			args = append(args, host)
+		}
+	}
+	query += ` GROUP BY host, name ORDER BY MAX(last_ms) DESC`
+	return s.db.QueryContext(ctx, query, args...)
 }

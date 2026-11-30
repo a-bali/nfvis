@@ -257,7 +257,19 @@ function params(values: Record<string, string | number | undefined>): string {
   return q.size ? `?${q.toString()}` : '';
 }
 
+export type SankeyDimension = 'host' | 'interface' | 'vlan';
+export type SankeyNode = { id: string; label: string; side: string; key: string; exporter?: string; other: boolean; value: number };
+export type Sankey = {
+  dimension: SankeyDimension;
+  metric: ChartMetric;
+  nodes: SankeyNode[];
+  links: { source: string; target: string; value: number }[];
+  limitation?: string;
+};
+
 export const api = {
+  sankey: (range: Range, dimension: SankeyDimension, metric: ChartMetric, signal?: AbortSignal) =>
+    get<Sankey>(`/api/v1/sankey${params({ dimension, metric, from: new Date(range.from_ms).toISOString(), to: new Date(range.to_ms).toISOString() })}`, signal),
   // Status is typed separately from Health: it carries no `database` block, so
   // the compiler stops anyone reintroducing a dependency on costly counts in
   // the poll path.

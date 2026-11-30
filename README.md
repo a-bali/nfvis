@@ -74,12 +74,15 @@ The Overview combines collector receipt and processing statistics, recent report
 
 ![Individual flows and traffic chart](docs/screenshots/flows.png)
 
-- **Interfaces, Hosts, VLANs and Protocols** rank traffic by bytes, packets and flows. Choose ingress/egress or source/destination where applicable, sort and paginate, and select a row to drill into matching individual flows. Hosts supports case-insensitive IP substring and reverse-DNS name search.
+- **Interfaces, Hosts, VLANs and Protocols** rank traffic by bytes, packets and flows. Choose ingress/egress or source/destination where applicable, sort, and select a row to drill into matching individual flows. Hosts always shows the top ten ranked rows (no pagination) and supports case-insensitive IP substring and reverse-DNS name search; the other ranked tables paginate.
 - **Flows** shows a traffic chart and individual records. Filter by source/destination host, input/output interface or VLAN, protocol and source/destination port; the filters also apply to the chart. Select a row for endpoint, timing, exporter and sampling details. Sortable columns are ordered across the result set, not just the current page.
+- **Traffic flow** Sankey charts on Hosts, Interfaces and VLANs show source host → destination host, input → output interface, and source → destination VLAN relationships, respectively. Choose bytes, packets or flow records independently of the table. Each side shows its top ten endpoints by that metric and folds the rest into **Other**; links include those folded relationships. Click an identifiable node or a link between two identifiable non-Other nodes to open directionally filtered Flows. Interfaces are distinguished and filtered by exporter. Other nodes and their links do not drill down.
 - **Charts** support bytes, packets or flows. On the Flows page, stack by interface, VLAN, host or protocol and toggle bands through the legend; up to ten named bands are shown plus an “Other” band. Collapse the Flows chart when focusing on the table.
 - **System** shows retention, DNS cache, ingest health, counters and database information, and can clear the DNS cache.
 
-Older windows may contain hourly aggregates after individual flows expire. Chart resolution depends on retained tiers, and filtered charts use retained raw flows. The UI reports coverage and query limitations; see [UI notices and warnings](docs/ui-notices.md).
+The Sankey uses the global time range but not the ranked table's direction, search or sort. Its own metric and raw-flow-only data can produce different results from the table, which can also use hourly aggregates. Collapse the panel to stop its requests. While expanded and visible, rolling ranges refresh about five seconds after each completed request; fixed-end ranges do not poll. Pause stops automatic polling, but changes, reopening the panel or tab, and explicit Refresh can still load data.
+
+Older windows may contain hourly aggregates after individual flows expire. Sankey relationships cannot be reconstructed from those aggregates, so coverage may be partial or unavailable; expired raw rows can remain until a retention sweep. Chart resolution depends on retained tiers, and filtered charts use retained raw flows. The UI reports coverage and query limitations; see [UI notices and warnings](docs/ui-notices.md).
 
 ## Defaults
 

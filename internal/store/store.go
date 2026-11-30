@@ -33,6 +33,13 @@ type Store struct {
 	statsAt     time.Time
 	statsCached Stats
 
+	// Sankey HTTP requests share admission across all servers using this pool.
+	sankeyGateOnce sync.Once
+	sankeySlots    chan struct{}
+	sankeyRequests chan struct{}
+	// Optional test synchronization after a scan has read its first row.
+	sankeyScanHook func(context.Context)
+
 	// nat is nil unless pre-NAT/post-NAT duplicate suppression is configured.
 	nat *natState
 	// pc is nil unless parent/child duplicate suppression is configured with at

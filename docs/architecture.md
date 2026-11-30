@@ -76,6 +76,12 @@ The dashboard polls every five seconds, so the read path avoids work proportiona
 - Coverage asks for the oldest and newest flow with two scalar subqueries (`SELECT (SELECT MIN(end_ms) …), (SELECT MAX(end_ms) …)`). Written as one aggregate over both columns, SQLite scans the whole end-time index instead of seeking its ends, which costs most of a second on a few million rows.
 - The exporter list comes from `agg_exporter`, which has a handful of rows per exporter, instead of `SELECT DISTINCT exporter FROM flows`; the raw table is only consulted while the aggregates are still empty.
 
+## Sankey relationships
+
+`GET /api/v1/sankey` requires `dimension=host|interface|vlan` and `metric=bytes|packets|flows`, with the usual `[from, to)` range applied to flow end times. It reads individual flows only, not hourly aggregates. Hosts and VLANs combine exporters; interface identity includes exporter and interface index. Each side is ranked independently by the selected metric, with ten named endpoints and an optional Other node; links aggregate the original pairs after folding. Records with zero value for the selected metric are omitted, and flows counts records. The response reports potentially incomplete or unavailable raw coverage, including ranges older than the raw retention cutoff even if expired rows remain pending a sweep.
+
+A request fails rather than returning a truncated graph if it encounters more than 10,000 distinct nonzero source–target pairs before folding (`422 query_too_large`). The 15-second request deadline includes admission, querying and host label lookup (`503 query_timeout`). Admission is bounded per store to two active requests and four waiting; excess requests receive `503 query_overloaded` with `Retry-After: 1`. This bounds Sankey concurrency but does not reserve database capacity against other workloads. Narrowing the time range can help with pair limits and timeouts; retry overloads later.
+
 ## Retention
 
 `retention.raw` and `retention.hourly` are independent. A bounded sweep (`cleanup_batch` rows per statement) deletes raw flows older than the raw deadline, hourly aggregates and historical DNS observations older than the hourly deadline, and `agg_traffic` rows older than their own tier retention (cutoffs aligned to the tier bucket). Because aggregates are written alongside raw flows, deleting old raw rows does not remove the surviving summaries.
