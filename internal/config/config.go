@@ -293,11 +293,51 @@ func DNSDialAddress(raw string) (string, error) {
 	return "", fmt.Errorf("%q is not an IP address with an optional port (for example 192.0.2.53 or 192.0.2.53:5353)", raw)
 }
 
-// Exporter assigns labels to a source IP and its interface indexes.
+// Exporter assigns a label and interface names to the addresses a device's
+// exports can arrive from. One device may show up under several source
+// addresses — a NAT or load-balancer hop in front of the collector rewrites the
+// source without changing the device — so Address accepts a scalar or a list,
+// and each entry may be an address or a CIDR block.
 type Exporter struct {
-	Address    string            `yaml:"address"`
+	Address    AddressList       `yaml:"address"`
 	Label      string            `yaml:"label"`
 	Interfaces map[uint32]string `yaml:"interfaces"`
+}
+
+// UnmarshalYAML accepts either a single address ("192.0.2.1") or a list of
+// addresses and CIDR blocks (["192.0.2.1", "10.0.0.0/8"]).
+func (a *AddressList) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		*a = AddressList{strings.TrimSpace(node.Value)}
+		return nil
+	case yaml.SequenceNode:
+		out := make(AddressList, 0, len(node.Content))
+		for _, item := range node.Content {
+			if item.Kind != yaml.ScalarNode {
+				return fmt.Errorf("address: every item must be an IP address or a CIDR block")
+			}
+			out = append(out, strings.TrimSpace(item.Value))
+		}
+		*a = out
+		return nil
+	case 0:
+		// An absent key leaves the list empty; Validate rejects it for exporters.
+		return nil
+	default:
+		return fmt.Errorf("address: expected an IP address, a CIDR block, or a list of them")
+	}
+}
+
+// AddressList is a set of addresses and CIDR blocks naming one exporter.
+type AddressList []string
+
+// String renders the list the way it is written in configuration.
+func (a AddressList) String() string {
+	if len(a) == 1 {
+		return a[0]
+	}
+	return "[" + strings.Join(a, ", ") + "]"
 }
 
 // VLANRule maps an endpoint CIDR to a VLAN tag.
@@ -492,17 +532,40 @@ func (c Config) Validate() error {
 		return errors.New("logging.level must be debug, info, warn, or error")
 	}
 
-	seenExporters := make(map[netip.Addr]bool)
+	// Exporters are matched against the source address a flow arrives from, so
+	// two exporters claiming the same address or overlapping blocks would make
+	// attribution a coin toss. Rejecting that at load is the only place the
+	// operator can still tell which device they meant.
+	seenExporters := make(map[netip.Addr]string)
+	seenPrefixes := make(map[netip.Prefix]string)
 	for i, e := range c.Exporters {
-		addr, err := netip.ParseAddr(strings.TrimSpace(e.Address))
-		if err != nil {
-			return fmt.Errorf("exporters[%d].address: %w", i, err)
+		if len(e.Address) == 0 {
+			return fmt.Errorf("exporters[%d].address: at least one address or CIDR block is required", i)
 		}
-		addr = addr.Unmap()
-		if seenExporters[addr] {
-			return fmt.Errorf("exporters[%d].address: duplicate exporter %s", i, addr)
+		for _, raw := range e.Address {
+			if strings.TrimSpace(raw) == "" {
+				return fmt.Errorf("exporters[%d].address: empty entry", i)
+			}
+			owner := describeExporter(i, e.Label)
+			// An address and a block are tracked separately: an explicit address
+			// always beats a covering block, so the two lists do not collide.
+			if prefix, ok := parseExporterBlock(raw); ok {
+				if previous, taken := seenPrefixes[prefix]; taken {
+					return fmt.Errorf("exporters[%d].address: %s is already claimed by %s", i, prefix, previous)
+				}
+				seenPrefixes[prefix] = owner
+				continue
+			}
+			addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				return fmt.Errorf("exporters[%d].address: %q is not an IP address or a CIDR block", i, raw)
+			}
+			addr = addr.Unmap()
+			if previous, taken := seenExporters[addr]; taken {
+				return fmt.Errorf("exporters[%d].address: duplicate exporter %s (already %s)", i, addr, previous)
+			}
+			seenExporters[addr] = owner
 		}
-		seenExporters[addr] = true
 		for idx := range e.Interfaces {
 			if idx == 0 {
 				return fmt.Errorf("exporters[%d].interfaces: index 0 is reserved for unknown", i)

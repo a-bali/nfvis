@@ -201,11 +201,18 @@ export type FlowPage = Range & {
   rows: Flow[];
 };
 
+// Exporter is one configured device. `addresses` lists every source address or
+// CIDR block its exports may arrive from — a NAT or load-balancer hop in front of
+// the collector rewrites the source without changing the device — and `address`
+// repeats the first for compatibility. `observed_addresses` names the ones that
+// have actually been seen.
 export type Exporter = {
   address: string;
+  addresses?: string[];
   label?: string;
   interfaces: Record<string, string>;
   observed: boolean;
+  observed_addresses?: string[];
 };
 
 export class APIError extends Error {
@@ -281,10 +288,18 @@ export const api = {
   exporters: (signal?: AbortSignal) =>
     get<{ exporters: Exporter[] }>('/api/v1/exporters', signal),
   coverage: (signal?: AbortSignal) => get<Coverage>('/api/v1/coverage', signal),
-  interfaceTimeseries: (range: Range, exporter: string, ifIndex: string, signal?: AbortSignal) =>
+  // The chart is addressed by the operator's names: an exporter label plus an
+  // interface index. The server resolves the label to the addresses that exporter
+  // has actually been seen from, so the client never needs to know which address
+  // a flow arrived on. Pass `exporter` instead to chart one raw source address.
+  interfaceTimeseries: (
+    range: Range,
+    selection: { label?: string; exporter?: string; ifIndex: string },
+    signal?: AbortSignal,
+  ) =>
     get<InterfaceSeries>(`/api/v1/interface-timeseries${params({
       from: new Date(range.from_ms).toISOString(), to: new Date(range.to_ms).toISOString(),
-      exporter, if_index: ifIndex,
+      label: selection.label, exporter: selection.exporter, if_index: selection.ifIndex,
     })}`, signal),
   timeseries: (
     range: Range,

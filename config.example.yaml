@@ -79,6 +79,20 @@ dns:
 
 # Optional exporter interface labels, CIDR-to-VLAN rules and VLAN names.
 # Configure these for your own network; exported VLAN tags take precedence.
+#
+# `address` takes one address, or a list of addresses and CIDR blocks. One device
+# can appear under several source addresses: a NAT or load-balancer hop in front
+# of the collector rewrites the source without changing the device. List them all,
+# and the label and interface names apply whichever address the export arrives
+# from. An exact address always beats a block that covers it, so a collector's own
+# address can be named separately from the range the hops use.
+#
+# exporters:
+#   - address: ["192.168.1.1", "10.244.0.0/8"]
+#     label: "opnsense"
+#     interfaces:
+#       1: wan
+#       2: lan
 exporters: []
 vlan_rules: []
 vlan_labels: {}

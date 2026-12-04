@@ -61,24 +61,16 @@ type Decoder interface {
 
 type decoder struct {
 	cfg        config.Config
-	exporters  map[netip.Addr]config.Exporter
+	exporters  *config.ExporterMatcher
 	classifier *Classifier
 	v9         *v9Decoder
 }
 
 // New creates a decoder supporting NetFlow v5 and v9.
 func New(cfg config.Config) Decoder {
-	exporters := make(map[netip.Addr]config.Exporter, len(cfg.Exporters))
-	for _, e := range cfg.Exporters {
-		addr, err := netip.ParseAddr(e.Address)
-		if err != nil {
-			continue
-		}
-		exporters[addr.Unmap()] = e
-	}
 	d := &decoder{
 		cfg:        cfg,
-		exporters:  exporters,
+		exporters:  config.NewExporterMatcher(cfg.Exporters),
 		classifier: NewClassifier(cfg),
 	}
 	d.v9 = newV9Decoder(d)
@@ -131,12 +123,12 @@ func (d *decoder) ExpireTemplates(now time.Time) int {
 // TemplateCount returns the number of currently cached v9 templates.
 func (d *decoder) TemplateCount() int { return d.v9.templateCount() }
 
+// labels resolves the source address a record arrived from to its configured
+// exporter. The address is a transport detail — a NAT or load-balancer hop in
+// front of the collector rewrites it — so the match is by address or covering
+// block, not by string equality against one configured IP.
 func (d *decoder) labels(exporter netip.Addr) (string, map[uint32]string) {
-	cfg, ok := d.exporters[exporter]
-	if !ok {
-		return "", nil
-	}
-	return cfg.Label, cfg.Interfaces
+	return d.exporters.InterfaceLabels(exporter)
 }
 
 func interfaceLabel(labels map[uint32]string, index uint32) string {

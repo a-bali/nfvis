@@ -12,7 +12,7 @@ import (
 func testConfig() config.Config {
 	c := config.Default()
 	c.Exporters = []config.Exporter{{
-		Address: "192.0.2.1", Label: "core",
+		Address: config.AddressList{"192.0.2.1"}, Label: "core",
 		Interfaces: map[uint32]string{1: "wan0", 2: "lan0"},
 	}}
 	c.VLANRules = []config.VLANRule{

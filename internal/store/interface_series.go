@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -19,7 +20,14 @@ type InterfaceSeries struct {
 
 // InterfaceTimeseries uses one resolution per chart from the available
 // fine or hourly rollups. Incomplete buckets do not contribute to rates.
-func (s *Store) InterfaceTimeseries(ctx context.Context, r Range, exporter string, index uint32) (InterfaceSeries, error) {
+//
+// `sources` is the set of source addresses the interface may be reported under.
+// One exporter label can cover several — the same device reached through a NAT or
+// load-balancer hop appears under the hop's address, not its own — so the caller
+// resolves a label to the addresses it has actually been seen from and passes
+// them all. An empty index or an empty source list yields an empty series rather
+// than an error: the interface may simply not have reported yet.
+func (s *Store) InterfaceTimeseries(ctx context.Context, r Range, sources []string, index uint32) (InterfaceSeries, error) {
 	result := InterfaceSeries{Range: r, Ingress: []Point{}, Egress: []Point{}, Limitations: []string{}}
 	var coverage Coverage
 	// Exporter and interface rollups are written in the same transaction.
@@ -40,26 +48,45 @@ func (s *Store) InterfaceTimeseries(ctx context.Context, r Range, exporter strin
 		if from >= to {
 			return nil
 		}
+		if len(sources) == 0 {
+			return nil
+		}
 		var args []any
 		var sql string
+		// The source list becomes an IN (?,?,…): one query per bucket width, so a
+		// label covering several addresses costs no extra round trip.
+		placeholders := make([]string, len(sources))
+		sourceArgs := make([]any, len(sources))
+		for i, source := range sources {
+			placeholders[i] = "?"
+			sourceArgs[i] = source
+		}
+		inSources := strings.Join(placeholders, ",")
 		switch source {
 		case "hourly":
-			sql = `SELECT hour_ms, direction, bytes, packets, flows FROM agg_interface
-           WHERE exporter = ? AND if_index = ? AND hour_ms >= ? AND hour_ms < ?`
-			args = []any{exporter, index, from, to}
+			// SUM in case one address was recorded under two rows for the same
+			// hour (a device that changed address mid-hour, which is exactly the
+			// case the block matching exists for).
+			sql = `SELECT hour_ms, direction, SUM(bytes), SUM(packets), SUM(flows) FROM agg_interface
+           WHERE exporter IN (` + inSources + `) AND if_index = ? AND hour_ms >= ? AND hour_ms < ?
+           GROUP BY hour_ms, direction`
+			args = append(append(args, sourceArgs...), index, from, to)
 		case "fine":
-			sql = `SELECT bucket_ms, direction, bytes, packets, flows FROM agg_interface_fine
-				WHERE res_ms = ? AND exporter = ? AND if_index = ? AND bucket_ms >= ? AND bucket_ms < ?`
-			args = []any{width, exporter, index, from, to}
+			sql = `SELECT bucket_ms, direction, SUM(bytes), SUM(packets), SUM(flows) FROM agg_interface_fine
+				WHERE res_ms = ? AND exporter IN (` + inSources + `) AND if_index = ? AND bucket_ms >= ? AND bucket_ms < ?
+				GROUP BY bucket_ms, direction`
+			args = append(args, width)
+			args = append(append(args, sourceArgs...), index, from, to)
 		default:
 			sql = `WITH matching AS (
      SELECT end_ms / ? * ? AS bucket, input_if, output_if, bytes, packets
-     FROM flows WHERE end_ms >= ? AND end_ms < ? AND exporter = ? AND (input_if = ? OR output_if = ?)
+     FROM flows WHERE end_ms >= ? AND end_ms < ? AND exporter IN (` + inSources + `) AND (input_if = ? OR output_if = ?)
     )
     SELECT bucket, 'ingress', SUM(bytes), SUM(packets), COUNT(*) FROM matching WHERE input_if = ? GROUP BY bucket
     UNION ALL
     SELECT bucket, 'egress', SUM(bytes), SUM(packets), COUNT(*) FROM matching WHERE output_if = ? GROUP BY bucket`
-			args = []any{width, width, from, to, exporter, index, index, index, index}
+			args = append(args, width, width, from, to)
+			args = append(append(args, sourceArgs...), index, index, index, index)
 		}
 		rows, err := s.db.QueryContext(ctx, sql, args...)
 		if err != nil {

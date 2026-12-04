@@ -170,3 +170,99 @@ func TestInterfaceTimeseries(t *testing.T) {
 		t.Fatalf("zero ifIndex: status %d", rec.Code)
 	}
 }
+
+// The production failure this feature exists for, end to end: the firewall's
+// exports arrive under an address that is not its configured one, because a
+// load-balancer hop rewrites the source. A block in `exporters[].address` claims
+// that address, the decoder labels the flows, and the chart addressed by the
+// exporter label therefore returns data.
+func TestInterfaceTimeseriesByLabelResolvesCoveredAddress(t *testing.T) {
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(t.TempDir(), "nfvis.db")
+	cfg.Exporters = []config.Exporter{{
+		Address:    config.AddressList{"192.168.1.1", "10.244.0.0/8"},
+		Label:      "opnsense",
+		Interfaces: map[uint32]string{1: "wan", 2: "lan"},
+	}}
+	st, err := store.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	end := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
+	// The flow arrives from the hop's address, inside the configured block.
+	if err := st.InsertBatch(context.Background(), []model.Flow{
+		{Exporter: "10.244.0.92", InputIf: 1, OutputIf: 2, Bytes: 900, Packets: 9,
+			EndMS: end.UnixMilli(), ReceivedAtMS: end.UnixMilli()},
+		{Exporter: "10.244.0.92", InputIf: 2, OutputIf: 1, Bytes: 300, Packets: 3,
+			EndMS: end.UnixMilli(), ReceivedAtMS: end.UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler := New(cfg, st, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), "test").Handler()
+
+	// /api/v1/exporters reports the configured entry as live, even though none of
+	// its literal addresses ever arrived.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/exporters", nil))
+	if rec.Code != 200 {
+		t.Fatalf("exporters status %d: %s", rec.Code, rec.Body.String())
+	}
+	var listed struct {
+		Exporters []struct {
+			Label             string   `json:"label"`
+			Address           string   `json:"address"`
+			Addresses         []string `json:"addresses"`
+			Observed          bool     `json:"observed"`
+			ObservedAddresses []string `json:"observed_addresses"`
+		} `json:"exporters"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Exporters) != 1 {
+		t.Fatalf("expected one exporter, got %+v", listed.Exporters)
+	}
+	got := listed.Exporters[0]
+	if !got.Observed || len(got.ObservedAddresses) != 1 || got.ObservedAddresses[0] != "10.244.0.92" {
+		t.Fatalf("exporter not reported live: %+v", got)
+	}
+	if len(got.Addresses) != 2 || got.Addresses[1] != "10.244.0.0/8" {
+		t.Fatalf("addresses not echoed: %+v", got.Addresses)
+	}
+
+	// The chart, addressed only by label and index, has data.
+	query := url.Values{
+		"from": {end.Add(-time.Minute).Format(time.RFC3339)}, "to": {end.Add(2 * time.Minute).Format(time.RFC3339)},
+		"label": {"opnsense"}, "if_index": {"1"},
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/interface-timeseries?"+query.Encode(), nil))
+	if rec.Code != 200 {
+		t.Fatalf("label chart status %d: %s", rec.Code, rec.Body.String())
+	}
+	var result store.InterfaceSeries
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	var in, out uint64
+	for _, p := range result.Ingress {
+		in += p.Bytes
+	}
+	for _, p := range result.Egress {
+		out += p.Bytes
+	}
+	if in != 900 || out != 300 {
+		t.Fatalf("label chart ingress=%d egress=%d, want 900/300", in, out)
+	}
+
+	// A label nobody configured stays an empty series rather than an error, so the
+	// chart can say "no traffic" without an error banner.
+	query.Set("label", "unknown-device")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/interface-timeseries?"+query.Encode(), nil))
+	if rec.Code != 200 {
+		t.Fatalf("unknown label status %d: %s", rec.Code, rec.Body.String())
+	}
+}
