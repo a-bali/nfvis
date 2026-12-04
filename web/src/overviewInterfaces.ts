@@ -141,16 +141,21 @@ export function resolveInterface(
   key: string,
   exporters: Exporter[] = [],
 ): { key?: string; option?: InterfaceOption } {
+  const trimmed = key.trim();
+  // `all` is the reader asking for the unfiltered chart. An empty value is not a
+  // request at all: it is a fresh visit, and the overview's default is the WAN
+  // interface. Collapsing the two is a regression — it silently turned the
+  // default view into "all reported traffic".
+  if (trimmed === 'all') return {};
   const option = parseInterfaceKey(options, key, exporters);
   if (option) return { key: option.key, option };
-  const trimmed = key.trim();
-  if (!trimmed || trimmed === 'all') return {};
+  const fallback = defaultInterface(options);
+  if (!trimmed) return fallback ? { key: fallback.key, option: fallback } : {};
   // A legacy "address@index" link before the exporter list arrives: the index is
   // still requestable, so the chart can start on the right interface.
   const at = trimmed.lastIndexOf('@');
   const index = at >= 0 ? trimmed.slice(at + 1) : trimmed;
-  const fallback = defaultInterface(options);
   if (Number(index) > 0 && fallback) return { key: `${fallback.exporter}@${Number(index)}` };
-  if (fallback) return { key: fallback.key };
+  if (fallback) return { key: fallback.key, option: fallback };
   return {};
 }

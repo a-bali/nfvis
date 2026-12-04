@@ -67,10 +67,23 @@ test('a link written against the old address@index scheme still resolves', () =>
   assert.equal(parseInterfaceKey(options, '10.244.0.92@1', [opnsense]), undefined);
 });
 
-test('"all" and empty mean the unfiltered chart', () => {
+test('"all" asks for the unfiltered chart', () => {
   const options = buildInterfaceOptions([opnsense]);
   assert.equal(parseInterfaceKey(options, 'all'), undefined);
   assert.equal(parseInterfaceKey(options, ''), undefined);
+  assert.deepEqual(resolveInterface(options, 'all', [opnsense]), {});
+});
+
+test('an empty selection is a fresh visit and defaults to the WAN interface', () => {
+  // Regression guard: an empty `interface=` used to fall through to "all
+  // reported traffic", which silently changed the page's default view.
+  const options = buildInterfaceOptions([opnsense]);
+  assert.equal(resolveInterface(options, '', [opnsense]).key, 'opnsense@1');
+  assert.equal(resolveInterface(options, '   ', [opnsense]).key, 'opnsense@1');
+  // Before the exporter list arrives there is still nothing to default to, and
+  // the unfiltered chart is the correct first paint.
+  assert.deepEqual(resolveInterface([], '', []), {});
+  // A URL that explicitly says "all" stays unfiltered.
   assert.deepEqual(resolveInterface(options, 'all', [opnsense]), {});
 });
 
