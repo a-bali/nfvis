@@ -174,7 +174,7 @@ func runSeed(ctx context.Context, st *store.Store, pat *pattern, cfg config.Conf
 		pat:    pat,
 		rnd:    rand.New(rand.NewSource(opt.seed)),
 		class:  decoder.NewClassifier(cfg),
-		labels: interfaceLabels(cfg),
+		labels: newSeededLabels(cfg),
 		seq:    map[string]uint32{},
 	}
 
@@ -234,7 +234,7 @@ type seeder struct {
 	pat    *pattern
 	rnd    *rand.Rand
 	class  *decoder.Classifier
-	labels map[string]map[uint32]string
+	labels *seededLabels
 	seq    map[string]uint32
 }
 
@@ -325,9 +325,9 @@ func (s *seeder) flow(hour, limit time.Time) model.Flow {
 		ExporterID:     uint32(r.Intn(4)),
 		Sequence:       s.seq[exporter],
 		InputIf:        inputIf,
-		InputLabel:     s.labels[exporter][inputIf],
+		InputLabel:     s.labels.forAddress(exporter)[inputIf],
 		OutputIf:       outputIf,
-		OutputLabel:    s.labels[exporter][outputIf],
+		OutputLabel:    s.labels.forAddress(exporter)[outputIf],
 		SrcAddr:        src,
 		DstAddr:        dst,
 		SrcPort:        uint16(srcPort),
@@ -376,19 +376,21 @@ func ephemeralPort(r *rand.Rand) int {
 	return 32768 + r.Intn(28000)
 }
 
-// interfaceLabels indexes the configured exporter interface names by address,
-// so seeded rows carry the same labels the decoder would attach.
-func interfaceLabels(cfg config.Config) map[string]map[uint32]string {
-	out := make(map[string]map[uint32]string, len(cfg.Exporters))
-	for _, exp := range cfg.Exporters {
-		addr := strings.TrimSpace(exp.Address)
-		ifaces := make(map[uint32]string, len(exp.Interfaces))
-		for idx, label := range exp.Interfaces {
-			ifaces[idx] = label
-		}
-		out[addr] = ifaces
+// seededLabels resolves a seeded flow's source address to the interface names the
+// decoder would attach, using the same matcher ingest uses so a benchmark run
+// exercises the same address-to-exporter rules as production.
+type seededLabels struct{ matcher *config.ExporterMatcher }
+
+func newSeededLabels(cfg config.Config) *seededLabels {
+	return &seededLabels{matcher: config.NewExporterMatcher(cfg.Exporters)}
+}
+
+func (l *seededLabels) forAddress(addr string) map[uint32]string {
+	if l == nil || l.matcher == nil {
+		return nil
 	}
-	return out
+	_, interfaces := l.matcher.InterfaceLabelsString(addr)
+	return interfaces
 }
 
 // report prints what the database now holds, which is the quickest way to spot

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,13 +37,19 @@ type Server struct {
 	// time and size distributions over the last 24 hours.
 	metrics *apiMetrics
 
+	// exporters resolves a flow's source address to its configured exporter.
+	// Built once: it is a pure function of configuration, and rebuilding it per
+	// request would put a parse in the path of every dashboard poll.
+	exporterLookup *config.ExporterMatcher
+
 	server *http.Server
 }
 
 // New creates an API server.
 func New(cfg config.Config, st *store.Store, collector *ingest.Collector, log *slog.Logger, version string) *Server {
 
-	a := &Server{cfg: cfg, store: st, collector: collector, log: log, version: version, metrics: newAPIMetrics()}
+	a := &Server{cfg: cfg, store: st, collector: collector, log: log, version: version, metrics: newAPIMetrics(),
+		exporterLookup: config.NewExporterMatcher(cfg.Exporters)}
 	a.server = &http.Server{Addr: cfg.Listen.HTTP, Handler: a.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	return a
 }
@@ -460,10 +467,16 @@ func (a *Server) config(w http.ResponseWriter, r *http.Request) {
 }
 
 type exporterInfo struct {
+	// Address is the first configured entry, kept for clients that predate the
+	// list. Addresses carries every address or CIDR block naming this exporter.
 	Address    string            `json:"address"`
+	Addresses  []string          `json:"addresses"`
 	Label      string            `json:"label,omitempty"`
 	Interfaces map[string]string `json:"interfaces"`
 	Observed   bool              `json:"observed"`
+	// ObservedAddresses names the addresses actually seen, so an operator can
+	// tell "configured and live" from "configured and never arrived".
+	ObservedAddresses []string `json:"observed_addresses,omitempty"`
 }
 
 func (a *Server) exporters(w http.ResponseWriter, r *http.Request) {
@@ -477,19 +490,74 @@ func (a *Server) exporters(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := make([]exporterInfo, 0, len(a.cfg.Exporters)+len(observed))
+	// Assign each observed address to the exporter that claims it, so an address
+	// covered by a block belongs to that device instead of surfacing as its own
+	// unlabelled entry. `unclaimed` is what is left.
+	claimed := make(map[string][]string, len(a.cfg.Exporters))
+	unclaimed := make([]string, 0, len(observed))
+	for addr := range observed {
+		exporter, ok := a.exporterLookup.ResolveString(addr)
+		label := strings.TrimSpace(exporter.Label)
+		if !ok || label == "" {
+			unclaimed = append(unclaimed, addr)
+			continue
+		}
+		claimed[label] = append(claimed[label], addr)
+	}
+	for _, addresses := range claimed {
+		sort.Strings(addresses)
+	}
 	for _, cfg := range a.cfg.Exporters {
-		addr := strings.TrimSpace(cfg.Address)
 		ifaces := make(map[string]string, len(cfg.Interfaces))
 		for k, v := range cfg.Interfaces {
 			ifaces[strconv.FormatUint(uint64(k), 10)] = v
 		}
-		out = append(out, exporterInfo{Address: addr, Label: cfg.Label, Interfaces: ifaces, Observed: observed[addr]})
-		delete(observed, addr)
+		// Addresses echoes configuration; observed_addresses names what actually
+		// arrived, which is the useful half when a device is reached through a hop.
+		addresses := append([]string(nil), cfg.Address...)
+		live := claimed[strings.TrimSpace(cfg.Label)]
+		info := exporterInfo{
+			Label: cfg.Label, Interfaces: ifaces, Addresses: addresses,
+			Observed: len(live) > 0, ObservedAddresses: live,
+		}
+		if len(addresses) > 0 {
+			info.Address = addresses[0]
+		}
+		out = append(out, info)
 	}
-	for addr := range observed {
-		out = append(out, exporterInfo{Address: addr, Interfaces: map[string]string{}, Observed: true})
+	sort.Strings(unclaimed)
+	for _, addr := range unclaimed {
+		out = append(out, exporterInfo{Address: addr, Addresses: []string{addr}, Interfaces: map[string]string{}, Observed: true})
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"exporters": out})
+}
+
+// exporterSources lists the source addresses a configured exporter label has
+// actually been seen from. One label can cover a block, and the address flows
+// carry is the one the last hop used, so the answer comes from the data rather
+// than from configuration: the configured exact address is included only when it
+// has been observed, so a chart never queries an address that never arrives.
+func (a *Server) exporterSources(ctx context.Context, label string) ([]string, error) {
+	exporter, ok := a.exporterLookup.ByLabel(label)
+	if !ok {
+		return nil, nil
+	}
+	observed, err := a.observedExporters(ctx, `SELECT DISTINCT exporter FROM agg_exporter`)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]string, 0, len(exporter.Address))
+	for addr := range observed {
+		claimed, found := a.exporterLookup.ResolveString(addr)
+		if !found || claimed.Label != exporter.Label {
+			continue
+		}
+		// Only an address this label claims, and never one another entry claims
+		// more specifically (Resolve already applied that precedence).
+		sources = append(sources, addr)
+	}
+	sort.Strings(sources)
+	return sources, nil
 }
 
 // observedExporters collects distinct exporter addresses, falling back to the
@@ -533,15 +601,47 @@ func (a *Server) interfaceTimeseries(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	exporter := strings.TrimSpace(r.URL.Query().Get("exporter"))
-	index, err := strconv.ParseUint(r.URL.Query().Get("if_index"), 10, 32)
-	if exporter == "" || err != nil || index == 0 {
-		writeError(w, http.StatusBadRequest, "bad_request", "exporter and a positive if_index are required")
+	// Two ways to name what to chart, because a chart may be asked for either:
+	//   label=<exporter label>&if_index=<n>  the operator's names (UI default)
+	//   exporter=<source address>&if_index=<n>  one device's raw view
+	// A label resolves to every address that exporter has been seen from, so a
+	// device behind a NAT or load-balancer hop charts without the caller knowing
+	// the hop's address.
+	label := strings.TrimSpace(r.URL.Query().Get("label"))
+	rawExporter := strings.TrimSpace(r.URL.Query().Get("exporter"))
+	query := r.URL.Query()
+	index, err := strconv.ParseUint(query.Get("if_index"), 10, 32)
+	if err != nil || index == 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "a positive if_index is required")
+		return
+	}
+	if label == "" && rawExporter == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "label or exporter is required")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeseriesTimeout)
 	defer cancel()
-	result, err := a.store.InterfaceTimeseries(ctx, tr, exporter, uint32(index))
+	var sources []string
+	if rawExporter != "" {
+		sources = []string{rawExporter}
+	} else {
+		sources, err = a.exporterSources(ctx, label)
+		if err != nil {
+			a.log.Error("interface timeseries label lookup failed", "error", err, "label", label)
+			writeError(w, http.StatusInternalServerError, "database", "interface timeseries label lookup failed")
+			return
+		}
+		if len(sources) == 0 {
+			// A configured label with no observed address yet: answer with an
+			// empty series rather than a 404, so the chart shows its own
+			// "no traffic" state instead of an error banner.
+			writeJSON(w, http.StatusOK, store.InterfaceSeries{
+				Range: tr, Ingress: []store.Point{}, Egress: []store.Point{}, Limitations: []string{},
+			})
+			return
+		}
+	}
+	result, err := a.store.InterfaceTimeseries(ctx, tr, sources, uint32(index))
 	if err != nil {
 		a.log.Error("interface timeseries query failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "database", "interface timeseries query failed")
@@ -754,16 +854,13 @@ func protocolLabel(key string) string {
 }
 
 func (a *Server) applyLabels(result *store.TopResult, dimension string) {
-	byAddr := make(map[string]config.Exporter, len(a.cfg.Exporters))
-	for _, e := range a.cfg.Exporters {
-		byAddr[strings.TrimSpace(e.Address)] = e
-	}
 	for i := range result.Rows {
 		row := &result.Rows[i]
 		if dimension == "exporter" {
-			if e, ok := byAddr[row.Key]; ok && e.Label != "" {
-				row.Label = e.Label
-			}
+			// The label is resolved from the source address against every address
+			// and block the exporter claims, so a device reached through a NAT or
+			// load-balancer hop still gets its name instead of a bare IP.
+			row.Label = a.exporterLookup.LabelForString(row.Key)
 			continue
 		}
 		if dimension == "protocol" {
@@ -787,8 +884,8 @@ func (a *Server) applyLabels(result *store.TopResult, dimension string) {
 		if !ok {
 			continue
 		}
-		if e, ok := byAddr[addr]; ok {
-			if label := e.Interfaces[parseUint32(idx)]; label != "" {
+		if _, interfaces := a.exporterLookup.InterfaceLabels(parseAddr(addr)); interfaces != nil {
+			if label := interfaces[parseUint32(idx)]; label != "" {
 				row.Label = label
 			}
 		}
@@ -925,6 +1022,16 @@ func parseUint32(s string) uint32 {
 		return 0
 	}
 	return uint32(v)
+}
+
+// parseAddr is netip.ParseAddr with the error dropped, for call sites that treat
+// an unparseable address as "no exporter matches".
+func parseAddr(raw string) netip.Addr {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr
 }
 
 func (a *Server) flows(w http.ResponseWriter, r *http.Request) {

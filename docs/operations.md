@@ -69,7 +69,7 @@ Important knobs:
 | `dns.cache_size` | Maximum cached addresses. Default `10000`. |
 | `dns.lookup_timeout` | Per-lookup timeout. Default `2s`. |
 | `dns.server` | Resolver for PTR queries: an IP with optional port (`192.0.2.53`, `192.0.2.53:5353`, `[fd00::1]:5353`), port 53 by default. Empty uses the system resolver from `/etc/resolv.conf`. A hostname is rejected, because resolving it would need the resolver being configured. Lookups go straight to this server (Go's resolver, `PreferGo`), so `/etc/resolv.conf` search domains and `ndots` do not apply. |
-| `exporters[].address` | UDP source IP of the device. Labels and interface names are keyed by this. |
+| `exporters[].address` | The UDP source address (or addresses) of the device: one IP, a CIDR block, or a list mixing both. Labels and interface names are keyed by this. List every address a device's exports can arrive from: a NAT or load-balancer hop in front of the collector rewrites the source without changing the device, so a firewall reached through one arrives under the hop's address. Matching is exact address first, then longest prefix; a block may not be claimed by two exporters, and an exact address may be listed inside a block belonging to another exporter to single that device out. |
 | `vlan_rules[]` | CIDR → VLAN mapping, scoped to `src`, `dst`, or `both`. Longest prefix wins; exported VLAN wins over rules. |
 | `vlan_labels` | Optional VLAN ID → display name mapping used by the VLAN tab. Unlabeled IDs show as `VLAN <id>`. |
 

@@ -17,6 +17,7 @@ import {
   type TopRow,
 } from './api';
 import { Chart, axisColor, gridColor, type EChartsOption } from './components/Chart';
+import { buildInterfaceOptions, resolveInterface } from './overviewInterfaces';
 import { SankeyPanel } from './components/SankeyPanel';
 import { sankeyFilters } from './components/sankeyOptions';
 import { topPageBounds } from './topPageBounds';
@@ -189,26 +190,6 @@ function navSearch(s: NavState): string {
   if (s.overviewInterface) p.set('interface', s.overviewInterface);
   const query = p.toString();
   return query ? `?${query}` : '';
-}
-
-function overviewInterfaces(exporters: Exporter[]) {
-  return exporters.flatMap((exporter) => Object.entries(exporter.interfaces ?? {})
-    .filter(([index]) => Number(index) > 0)
-    .map(([index, label]) => ({
-      key: `${exporter.address}@${index}`,
-      address: exporter.address,
-      index,
-      name: label || `Interface ${index}`,
-      exporter: exporter.label || exporter.address,
-      wan: /^wan(?:[ _-]?\d+)?$/i.test(label.trim()),
-      observed: exporter.observed,
-    })))
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.key.localeCompare(b.key));
-}
-
-function selectedOverviewInterface(options: ReturnType<typeof overviewInterfaces>, key: string) {
-  if (key === 'all') return undefined;
-  return options.find((option) => option.key === key) ?? options.find((option) => option.wan && option.observed) ?? options.find((option) => option.wan);
 }
 
 const METRIC_LABELS: Record<ChartMetric, string> = { bytes: 'Bytes', packets: 'Packets', flows: 'Flows' };
@@ -508,9 +489,14 @@ export default function App() {
   const [exporters, setExporters] = useState<Exporter[]>([]);
   const [timeseries, setTimeseries] = useState<Timeseries | null>(null);
   const [directional, setDirectional] = useState<{ key: string; series: InterfaceSeries } | null>(null);
-  const overviewOptions = useMemo(() => overviewInterfaces(exporters), [exporters]);
-  const overviewSelection = selectedOverviewInterface(overviewOptions, nav.overviewInterface);
-  const visibleDirectional = directional?.key === overviewSelection?.key ? directional?.series : undefined;
+  const overviewOptions = useMemo(() => buildInterfaceOptions(exporters), [exporters]);
+  // `chartTarget.key` is what to request; `overviewSelection` is the resolved
+  // configuration behind it. They are separate because an index in the link is
+  // requestable before the exporter list arrives — waiting for that list is how
+  // a first load (or a failed exporters call) used to leave the chart empty.
+  const chartTarget = resolveInterface(overviewOptions, nav.overviewInterface, exporters);
+  const overviewSelection = chartTarget.option;
+  const visibleDirectional = directional?.key === chartTarget.key ? directional?.series : undefined;
   const [recentTraffic, setRecentTraffic] = useState<Timeseries[]>([]);
   const [flowSeries, setFlowSeries] = useState<Timeseries | null>(null);
   const [chartLoading, setChartLoading] = useState(false);
@@ -750,7 +736,7 @@ export default function App() {
     // "no data" flash on the overview. `directional === null` says plainly that
     // the series for the selected interface has never arrived, so the spinner
     // covers the first load without re-arming on every polling tick.
-    const directionalView = nav.view === 'overview' && !!overviewSelection;
+    const directionalView = nav.view === 'overview' && !!chartTarget.key;
     const showSpinner = chartView
       && (loadedQueryKey.current !== chartQueryKey || (directionalView && !directional));
     if (showSpinner) setChartLoading(true);
@@ -780,9 +766,11 @@ export default function App() {
           setFlows(null);
         } else if (nav.view === 'overview') {
           const end = Date.now();
-          const selection = selectedOverviewInterface(overviewInterfaces(exportersRef.current), nav.overviewInterface);
+          const target = resolveInterface(buildInterfaceOptions(exportersRef.current), nav.overviewInterface, exportersRef.current);
           const [interfaceSeries, ts, ...recent] = await Promise.all([
-            selection ? track(api.interfaceTimeseries(range, selection.address, selection.index, signal)) : Promise.resolve(null),
+            target.key && target.option
+              ? track(api.interfaceTimeseries(range, { label: target.option.exporter, ifIndex: target.option.index }, signal))
+              : Promise.resolve(null),
             track(api.timeseries(range, {}, { metric: nav.metric }, signal)),
             // These three cards only display a total for the window, so one bucket
             // per window is enough: 1441 one-minute points carry the same sum as a
@@ -795,7 +783,7 @@ export default function App() {
             ))),
           ]);
           if (cancelled) return;
-          setDirectional(selection && interfaceSeries ? { key: selection.key, series: interfaceSeries } : null);
+          setDirectional(target.key && interfaceSeries ? { key: target.key, series: interfaceSeries } : null);
           setRecentTraffic(recent);
           setTimeseries(ts);
           setFlowSeries(null);
@@ -1134,15 +1122,15 @@ export default function App() {
     };
   };
 
-  const tsOption = useMemo(() => overviewSelection
-    ? seriesOption(null, [], { result: visibleDirectional, wan: overviewSelection.wan })
-    : seriesOption(timeseries), [timeseries, nav.metric, overviewSelection, visibleDirectional, narrow]);
+  const tsOption = useMemo(() => chartTarget.key
+    ? seriesOption(null, [], { result: visibleDirectional, wan: overviewSelection?.wan ?? false })
+    : seriesOption(timeseries), [timeseries, nav.metric, chartTarget.key, overviewSelection, visibleDirectional, narrow]);
   // Three states, and they must stay distinct: loading, loaded-and-empty, and
   // loaded-with-data. Collapsing the first two is what makes a slow query look
   // like a missing exporter. `!flowSeries` marks a series that has been cleared
   // for another view, so it does not count as "loaded".
-  const overviewLoaded = overviewSelection ? !!visibleDirectional : timeseries !== null;
-  const overviewHasData = overviewSelection
+  const overviewLoaded = chartTarget.key ? !!visibleDirectional : timeseries !== null;
+  const overviewHasData = chartTarget.key
     ? !!visibleDirectional?.ingress.some((point, i) => point.flows || visibleDirectional.egress[i]?.flows)
     : !!timeseries?.points.length;
   const flowChartOption = useMemo(
@@ -1154,7 +1142,7 @@ export default function App() {
     [timeseries, flowSeries],
   );
   const seriesIdentity = `${range.from_ms}|${range.to_ms}`;
-  const overviewResetKey = `${seriesIdentity}|${overviewSelection?.key ?? 'all'}`;
+  const overviewResetKey = `${seriesIdentity}|${chartTarget.key ?? 'all'}`;
   const flowResetKey = `${seriesIdentity}|${nav.splitBy}|${FILTER_KEYS.map((key) => `${key}=${nav.flowFilters[key] ?? ''}`).join('&')}`;
   // Reset hidden bands only when the chart's shape changes, not on every 5 s
   // polling tick (which shifts the window bounds).
@@ -1189,7 +1177,7 @@ export default function App() {
 
   const counters = health?.counters ?? {};
   const coverage: Coverage | undefined = health?.coverage;
-  const overviewLimitations = overviewSelection ? visibleDirectional?.limitations : timeseries?.limitations;
+  const overviewLimitations = chartTarget.key ? visibleDirectional?.limitations : timeseries?.limitations;
   const limitations = [...(nav.view === 'overview' ? overviewLimitations ?? [] : []), ...(flowSeries?.limitations ?? []), ...(top?.limitations ?? [])]
     .filter((v, i, a) => a.indexOf(v) === i);
   const visibleTop = topResultKey === topQueryKey ? top : null;
@@ -1309,14 +1297,14 @@ export default function App() {
               <div className="card"><span className="card-label">All reported traffic · Selected window</span><Stat label="Bytes" value={fmtBytes(selectedTotals.bytes)} /><Stat label="Packets" value={fmtNumber(selectedTotals.packets)} /><Stat label="Flows" value={fmtNumber(selectedTotals.flows)} /></div>
               </section>
             </div>
-            <Panel title={overviewSelection ? 'Interface traffic' : 'All reported traffic'} action={<div className="overview-chart-controls">
+            <Panel title={chartTarget.key ? 'Interface traffic' : 'All reported traffic'} action={<div className="overview-chart-controls">
               <label className="chart-stack">
                 <span>Interface</span>
-                <select className="chart-split" aria-label="Interface" value={overviewSelection?.key ?? 'all'}
+                <select className="chart-split" aria-label="Interface" value={chartTarget.key ?? 'all'}
                   onChange={(e) => updateNav({ overviewInterface: e.target.value }, 'push')}>
                   <option value="all">All reported traffic</option>
                   {overviewOptions.map((option) => <option key={option.key} value={option.key}>
-                    {option.name}{exporters.length > 1 ? ` · ${option.exporter} (${option.address})` : ''}
+                    {option.name}{exporters.length > 1 ? ` · ${option.exporterLabel}` : ''}
                   </option>)}
                 </select>
               </label>

@@ -85,7 +85,7 @@ func TestUDPIngestToAPI(t *testing.T) {
 	cfg.Decoder.QueueSize = 64
 	cfg.DNS.Enabled = false
 	// The loopback UDP sender is the exporter from the collector's perspective.
-	cfg.Exporters = []config.Exporter{{Address: "127.0.0.1", Label: "edge", Interfaces: map[uint32]string{1: "wan0", 2: "lan0"}}}
+	cfg.Exporters = []config.Exporter{{Address: config.AddressList{"127.0.0.1"}, Label: "edge", Interfaces: map[uint32]string{1: "wan0", 2: "lan0"}}}
 
 	st, err := store.Open(cfg)
 	if err != nil {

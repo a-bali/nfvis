@@ -26,7 +26,7 @@ func TestFineInterfaceHistorySurvivesRawExpiry(t *testing.T) {
 	if countRows(t, st, "flows") != 0 {
 		t.Fatal("fixture not pruned")
 	}
-	got, err := st.InterfaceTimeseries(ctx, Range{FromMS: start.UnixMilli(), ToMS: start.Add(time.Hour).UnixMilli()}, in.Exporter, 1)
+	got, err := st.InterfaceTimeseries(ctx, Range{FromMS: start.UnixMilli(), ToMS: start.Add(time.Hour).UnixMilli()}, []string{in.Exporter}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestUpgradeBackfillsFineInterfacesAndReopenDoesNotDuplicate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := upgraded.InterfaceTimeseries(ctx, Range{FromMS: start.UnixMilli(), ToMS: start.Add(2 * time.Minute).UnixMilli()}, a.Exporter, 1)
+		got, err := upgraded.InterfaceTimeseries(ctx, Range{FromMS: start.UnixMilli(), ToMS: start.Add(2 * time.Minute).UnixMilli()}, []string{a.Exporter}, 1)
 		if err != nil {
 			upgraded.Close()
 			t.Fatal(err)
